@@ -6,7 +6,8 @@ import threading
 import re
 import os
 import sys
-from flask import Flask, Response, render_template_string, request, url_for
+import uuid
+from flask import Flask, Response, render_template_string, request, url_for, send_from_directory, jsonify
 
 # Mock subprocess fallback if required
 if __name__ != "__main__":
@@ -25,6 +26,12 @@ if __name__ != "__main__":
         subprocess = MockSubprocess()
 
 app = Flask(__name__)
+
+# Server-side recording storage
+RECORDINGS_DIR = "/tmp/radio_recordings"
+os.makedirs(RECORDINGS_DIR, exist_ok=True)
+active_recordings = {}
+recordings_lock = threading.Lock()
 
 # 📡 Categorized Radio & TV Stations
 STATION_CATEGORIES = {
@@ -277,7 +284,84 @@ def stream_station(station_name):
     return Response(generate_stream(url), mimetype="audio/mpeg")
 
 
-# 📻 Keypad-friendly interface with 3 Tabs, Random AIR [0], & Recorder [*]
+# 🎙️ Server-side recording routes
+@app.route("/record/start/<station_name>")
+def start_record_route(station_name):
+    url = RADIO_STATIONS.get(station_name)
+    if not url:
+        return jsonify({"error": "Station not found"}), 404
+
+    st_title = station_name
+    for cat in STATION_CATEGORIES.values():
+        if station_name in cat:
+            st_title = cat[station_name]["title"]
+            break
+
+    safe_name = re.sub(r'[^a-zA-Z0-9_-]+', '_', st_title).strip('_') or "radio"
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    rec_id = uuid.uuid4().hex[:8]
+    filename = f"{safe_name}_{stamp}_{rec_id}.mp3"
+    filepath = os.path.join(RECORDINGS_DIR, filename)
+
+    stop_event = threading.Event()
+    state = {
+        "id": rec_id,
+        "filename": filename,
+        "filepath": filepath,
+        "bytes": 0,
+        "stop_event": stop_event,
+        "done": False,
+    }
+
+    def writer():
+        try:
+            with open(filepath, "wb") as f:
+                for chunk in generate_stream(url):
+                    if stop_event.is_set():
+                        break
+                    f.write(chunk)
+                    with recordings_lock:
+                        state["bytes"] += len(chunk)
+        finally:
+            with recordings_lock:
+                state["done"] = True
+
+    with recordings_lock:
+        active_recordings[rec_id] = state
+
+    threading.Thread(target=writer, daemon=True).start()
+    return jsonify({"rec_id": rec_id, "filename": filename})
+
+
+@app.route("/record/stop/<rec_id>")
+def stop_record_route(rec_id):
+    with recordings_lock:
+        state = active_recordings.get(rec_id)
+    if not state:
+        return jsonify({"error": "Recording not found"}), 404
+
+    state["stop_event"].set()
+    for _ in range(20):
+        if state["done"]:
+            break
+        time.sleep(0.1)
+
+    size = os.path.getsize(state["filepath"]) if os.path.exists(state["filepath"]) else 0
+    return jsonify({
+        "rec_id": rec_id,
+        "filename": state["filename"],
+        "bytes": size,
+        "download_url": url_for("download_recording", filename=state["filename"])
+    })
+
+
+@app.route("/download/<filename>")
+def download_recording(filename):
+    safe_filename = os.path.basename(filename)
+    return send_from_directory(RECORDINGS_DIR, safe_filename, as_attachment=True)
+
+
+# 📻 Keypad-friendly interface with 3 Tabs, Random [0] per Tab, & Recorder [*]
 @app.route("/")
 def index():
     stream_base_url = url_for('stream_station', station_name='_DUMMY_', _external=True).replace('_DUMMY_', '')
@@ -375,7 +459,7 @@ def index():
                 color: #fff;
             }
 
-            /* Random AIR Top Button */
+            /* Random Top Button */
             .random-bar {
                 margin-bottom: 10px;
             }
@@ -525,7 +609,7 @@ def index():
         <!-- AIR Tab -->
         <div id="tab-air" class="tab-pane active">
             <div class="random-bar">
-                <button class="random-btn" onclick="playRandomAir()">🎲 Random AIR Station [0]</button>
+                <button class="random-btn" onclick="playRandom('air')">🎲 Random AIR Station [0]</button>
             </div>
             <div class="station-grid">
                 {% for id, item in categories.air.items() %}
@@ -541,6 +625,9 @@ def index():
 
         <!-- TV Streams Tab -->
         <div id="tab-tv" class="tab-pane">
+            <div class="random-bar">
+                <button class="random-btn" onclick="playRandom('tv')">🎲 Random TV Stream [0]</button>
+            </div>
             <div class="station-grid">
                 {% for id, item in categories.tv.items() %}
                     <div class="station" data-title="{{ item.title }}">
@@ -555,6 +642,9 @@ def index():
 
         <!-- Others Tab -->
         <div id="tab-others" class="tab-pane">
+            <div class="random-bar">
+                <button class="random-btn" onclick="playRandom('others')">🎲 Random Other Station [0]</button>
+            </div>
             <div class="station-grid">
                 {% for id, item in categories.others.items() %}
                     <div class="station" data-title="{{ item.title }}">
@@ -575,12 +665,17 @@ def index():
                 <button onclick="toggleRecord()" id="recordButton">⏺ Rec [*]</button>
                 <button onclick="copyUrl()" id="playerCopyButton">🔗 Copy</button>
             </div>
-            <div class="info">0=Random AIR | *=Rec | 2=Prev 5=Pause 8=Next #=Back</div>
+            <div class="info">0=Random (Active Tab) | *=Rec | 2=Prev 5=Pause 8=Next #=Back</div>
         </div>
 
         <script>
             const allStations = {{ all_stations|tojson }};
-            const airStations = allStations.filter(s => s.category === 'air');
+            const stationsByCategory = {
+                air: allStations.filter(s => s.category === 'air'),
+                tv: allStations.filter(s => s.category === 'tv'),
+                others: allStations.filter(s => s.category === 'others')
+            };
+            let activeTab = 'air';
             let current = -1;
             const audio = document.getElementById("audio");
             const player = document.getElementById("player");
@@ -589,14 +684,11 @@ def index():
             const playerCopyBtn = document.getElementById("playerCopyButton");
             const recordBtn = document.getElementById("recordButton");
 
-            // Recording State
-            let isRecording = false;
-            let recordController = null;
-            let recordedChunks = [];
-            let recordedBytes = 0;
-            let recordStationTitle = "";
+            // Server-side recording state
+            let activeRecId = null;
 
             function switchTab(tabKey) {
+                activeTab = tabKey;
                 document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
                 document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
 
@@ -621,8 +713,8 @@ def index():
             }
 
             function play(id){
-                if (isRecording) {
-                    stopRecording(true);
+                if (activeRecId) {
+                    stopRecording();
                 }
                 current = allStations.findIndex(s => s.id === id);
                 if (current === -1) return;
@@ -634,94 +726,66 @@ def index():
                 playerCopyBtn.textContent = '🔗 Copy';
             }
 
-            function playRandomAir() {
-                if (!airStations || airStations.length === 0) return;
-                let randIdx = Math.floor(Math.random() * airStations.length);
-                // Avoid repeating the exact same station if multiple exist
-                if (airStations.length > 1 && current !== -1 && airStations[randIdx].id === allStations[current].id) {
-                    randIdx = (randIdx + 1) % airStations.length;
+            function playRandom(catKey) {
+                const targetCat = catKey || activeTab || 'air';
+                const pool = stationsByCategory[targetCat] || [];
+                if (pool.length === 0) return;
+
+                let randIdx = Math.floor(Math.random() * pool.length);
+                if (pool.length > 1 && current !== -1 && pool[randIdx].id === allStations[current].id) {
+                    randIdx = (randIdx + 1) % pool.length;
                 }
-                play(airStations[randIdx].id);
+                play(pool[randIdx].id);
             }
 
             function toggleRecord() {
                 if (current === -1) return;
-                if (isRecording) {
-                    stopRecording(true);
+                if (activeRecId) {
+                    stopRecording();
                 } else {
                     startRecording();
                 }
             }
 
-            async function startRecording() {
-                if (current === -1 || isRecording) return;
+            function startRecording() {
+                if (current === -1 || activeRecId) return;
                 const st = allStations[current];
-                const streamUrl = streamBaseUrl + st.id;
-
-                isRecording = true;
-                recordedChunks = [];
-                recordedBytes = 0;
-                recordStationTitle = st.title.replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '') || 'radio';
-                recordController = new AbortController();
-
-                recordBtn.classList.add('recording');
-                recordBtn.textContent = '⏹ Stop (0 KB) [*]';
-
-                try {
-                    const response = await fetch(streamUrl, { signal: recordController.signal });
-                    const reader = response.body.getReader();
-
-                    while (isRecording) {
-                        const { done, value } = await reader.read();
-                        if (done) break;
-                        if (value) {
-                            recordedChunks.push(value);
-                            recordedBytes += value.length;
-                            const kb = Math.round(recordedBytes / 1024);
-                            recordBtn.textContent = `⏹ Save (${kb} KB) [*]`;
-                        }
+                const xhr = new XMLHttpRequest();
+                xhr.open("GET", "/record/start/" + encodeURIComponent(st.id), true);
+                xhr.onload = function () {
+                    if (xhr.status === 200) {
+                        const data = JSON.parse(xhr.responseText);
+                        activeRecId = data.rec_id;
+                        recordBtn.classList.add("recording");
+                        recordBtn.textContent = "⏹ Stop & Save [*]";
+                        now.textContent = "⏺ REC: " + st.title.toUpperCase();
                     }
-                } catch (err) {
-                    if (err.name !== 'AbortError') {
-                        console.error('Recording error:', err);
-                    }
-                }
+                };
+                xhr.send();
             }
 
-            function stopRecording(saveFile = true) {
-                if (!isRecording) return;
-                isRecording = false;
-                if (recordController) {
-                    recordController.abort();
-                    recordController = null;
+            function stopRecording() {
+                if (!activeRecId) return;
+                const recId = activeRecId;
+                activeRecId = null;
+                recordBtn.classList.remove("recording");
+                recordBtn.textContent = "⏺ Rec [*]";
+
+                if (current !== -1) {
+                    now.textContent = "▶ " + allStations[current].title.toUpperCase();
                 }
 
-                recordBtn.classList.remove('recording');
-                recordBtn.textContent = '⏺ Rec [*]';
-
-                if (saveFile && recordedChunks.length > 0) {
-                    const blob = new Blob(recordedChunks, { type: 'audio/mpeg' });
-                    const url = URL.createObjectURL(blob);
-                    const nowObj = new Date();
-                    const stamp = nowObj.getFullYear() +
-                        String(nowObj.getMonth() + 1).padStart(2, '0') +
-                        String(nowObj.getDate()).padStart(2, '0') + '_' +
-                        String(nowObj.getHours()).padStart(2, '0') +
-                        String(nowObj.getMinutes()).padStart(2, '0');
-
-                    const a = document.createElement('a');
-                    a.style.display = 'none';
-                    a.href = url;
-                    a.download = `${recordStationTitle}_${stamp}.mp3`;
-                    document.body.appendChild(a);
-                    a.click();
-                    setTimeout(() => {
-                        document.body.removeChild(a);
-                        URL.revokeObjectURL(url);
-                    }, 1000);
-                }
-                recordedChunks = [];
-                recordedBytes = 0;
+                const xhr = new XMLHttpRequest();
+                xhr.open("GET", "/record/stop/" + encodeURIComponent(recId), true);
+                xhr.onload = function () {
+                    if (xhr.status === 200) {
+                        const res = JSON.parse(xhr.responseText);
+                        if (res.download_url) {
+                            window.location.href = res.download_url;
+                        }
+                    }
+                };
+                xhr.send();
             }
 
             function copyUrl(){
@@ -744,8 +808,8 @@ def index():
                 }
             }
             function back(){ 
-                if (isRecording) {
-                    stopRecording(true);
+                if (activeRecId) {
+                    stopRecording();
                 }
                 player.style.display = "none"; 
                 audio.pause(); 
@@ -753,7 +817,6 @@ def index():
             }
 
             document.addEventListener("keydown", e => {
-                // Ignore shortcuts while typing in the search input
                 if (document.activeElement && document.activeElement.id === "searchInput") {
                     return;
                 }
@@ -761,7 +824,7 @@ def index():
                 const k = e.key;
                 if (k === "0") {
                     e.preventDefault();
-                    playRandomAir();
+                    playRandom(activeTab);
                     return;
                 }
 
