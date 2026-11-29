@@ -179,7 +179,6 @@ def update_all_akashvani():
 def schedule_periodic_updates(interval_hours=12):
     """Background worker: fetches on launch and refreshes every 12 hours without blocking startup."""
     def worker():
-        # Fetch in background so Flask binds to port immediately
         update_all_akashvani()
         while True:
             time.sleep(interval_hours * 3600)
@@ -278,7 +277,7 @@ def stream_station(station_name):
     return Response(generate_stream(url), mimetype="audio/mpeg")
 
 
-# 📻 Keypad-friendly interface with 3 Tabs & Instant Search
+# 📻 Keypad-friendly interface with 3 Tabs, Random AIR [0], & Recorder [*]
 @app.route("/")
 def index():
     stream_base_url = url_for('stream_station', station_name='_DUMMY_', _external=True).replace('_DUMMY_', '')
@@ -289,7 +288,8 @@ def index():
             all_stations.append({
                 "id": st_id,
                 "title": st_info["title"],
-                "url": st_info["url"]
+                "url": st_info["url"],
+                "category": cat_key
             })
 
     html = """
@@ -306,7 +306,7 @@ def index():
                 text-align: center; 
                 margin: 0; 
                 padding: 5px;
-                padding-bottom: 130px;
+                padding-bottom: 140px;
             }
             h2 { 
                 font-size: 18px; 
@@ -373,6 +373,28 @@ def index():
             .tab-btn:hover:not(.active) {
                 background: #003300;
                 color: #fff;
+            }
+
+            /* Random AIR Top Button */
+            .random-bar {
+                margin-bottom: 10px;
+            }
+            .random-btn {
+                width: 100%;
+                max-width: 450px;
+                background: #002200;
+                color: yellow;
+                border: 1px solid yellow;
+                padding: 9px;
+                font-family: monospace;
+                font-size: 13px;
+                font-weight: bold;
+                border-radius: 5px;
+                cursor: pointer;
+            }
+            .random-btn:hover, .random-btn:active {
+                background: yellow;
+                color: black;
             }
 
             /* Tab Panes */
@@ -454,7 +476,7 @@ def index():
             audio { width: 90%; height: 25px; }
 
             .info { 
-                font-size: 12px; 
+                font-size: 11px; 
                 color: #0f0; 
                 margin: 3px 0; 
             }
@@ -463,18 +485,26 @@ def index():
                 display: flex; 
                 justify-content: center; 
                 align-items: center; 
-                gap: 10px; 
+                gap: 8px; 
+                margin: 3px 0;
             }
             .player-controls button { 
                 background: #222; 
                 color: #fff; 
                 border: 1px solid lime; 
-                padding: 3px 6px; 
+                padding: 4px 8px; 
+                font-family: monospace;
                 font-size: 12px; 
                 border-radius: 3px; 
                 cursor: pointer; 
             }
             .player-controls button:hover { background: #444; }
+            .player-controls button.recording {
+                background: #990000;
+                border-color: #ff4444;
+                color: yellow;
+                font-weight: bold;
+            }
         </style>
     </head>
     <body>
@@ -494,6 +524,9 @@ def index():
 
         <!-- AIR Tab -->
         <div id="tab-air" class="tab-pane active">
+            <div class="random-bar">
+                <button class="random-btn" onclick="playRandomAir()">🎲 Random AIR Station [0]</button>
+            </div>
             <div class="station-grid">
                 {% for id, item in categories.air.items() %}
                     <div class="station" data-title="{{ item.title }}">
@@ -539,19 +572,29 @@ def index():
             <div class="info" id="nowPlaying"></div>
             <audio id="audio" controls autoplay></audio>
             <div class="player-controls">
+                <button onclick="toggleRecord()" id="recordButton">⏺ Rec [*]</button>
                 <button onclick="copyUrl()" id="playerCopyButton">🔗 Copy</button>
             </div>
-            <div class="info">2=Prev 5=Play/Pause 8=Next 0=Back</div>
+            <div class="info">0=Random AIR | *=Rec | 2=Prev 5=Pause 8=Next #=Back</div>
         </div>
 
         <script>
             const allStations = {{ all_stations|tojson }};
+            const airStations = allStations.filter(s => s.category === 'air');
             let current = -1;
             const audio = document.getElementById("audio");
             const player = document.getElementById("player");
             const now = document.getElementById("nowPlaying");
             const streamBaseUrl = "{{ stream_base_url }}";
             const playerCopyBtn = document.getElementById("playerCopyButton");
+            const recordBtn = document.getElementById("recordButton");
+
+            // Recording State
+            let isRecording = false;
+            let recordController = null;
+            let recordedChunks = [];
+            let recordedBytes = 0;
+            let recordStationTitle = "";
 
             function switchTab(tabKey) {
                 document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
@@ -578,6 +621,9 @@ def index():
             }
 
             function play(id){
+                if (isRecording) {
+                    stopRecording(true);
+                }
                 current = allStations.findIndex(s => s.id === id);
                 if (current === -1) return;
                 const st = allStations[current];
@@ -586,7 +632,96 @@ def index():
                 now.textContent = "▶ " + st.title.toUpperCase();
                 player.style.display = "block";
                 playerCopyBtn.textContent = '🔗 Copy';
-                window.scrollTo(0, document.body.scrollHeight);
+            }
+
+            function playRandomAir() {
+                if (!airStations || airStations.length === 0) return;
+                let randIdx = Math.floor(Math.random() * airStations.length);
+                // Avoid repeating the exact same station if multiple exist
+                if (airStations.length > 1 && current !== -1 && airStations[randIdx].id === allStations[current].id) {
+                    randIdx = (randIdx + 1) % airStations.length;
+                }
+                play(airStations[randIdx].id);
+            }
+
+            function toggleRecord() {
+                if (current === -1) return;
+                if (isRecording) {
+                    stopRecording(true);
+                } else {
+                    startRecording();
+                }
+            }
+
+            async function startRecording() {
+                if (current === -1 || isRecording) return;
+                const st = allStations[current];
+                const streamUrl = streamBaseUrl + st.id;
+
+                isRecording = true;
+                recordedChunks = [];
+                recordedBytes = 0;
+                recordStationTitle = st.title.replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '') || 'radio';
+                recordController = new AbortController();
+
+                recordBtn.classList.add('recording');
+                recordBtn.textContent = '⏹ Stop (0 KB) [*]';
+
+                try {
+                    const response = await fetch(streamUrl, { signal: recordController.signal });
+                    const reader = response.body.getReader();
+
+                    while (isRecording) {
+                        const { done, value } = await reader.read();
+                        if (done) break;
+                        if (value) {
+                            recordedChunks.push(value);
+                            recordedBytes += value.length;
+                            const kb = Math.round(recordedBytes / 1024);
+                            recordBtn.textContent = `⏹ Save (${kb} KB) [*]`;
+                        }
+                    }
+                } catch (err) {
+                    if (err.name !== 'AbortError') {
+                        console.error('Recording error:', err);
+                    }
+                }
+            }
+
+            function stopRecording(saveFile = true) {
+                if (!isRecording) return;
+                isRecording = false;
+                if (recordController) {
+                    recordController.abort();
+                    recordController = null;
+                }
+
+                recordBtn.classList.remove('recording');
+                recordBtn.textContent = '⏺ Rec [*]';
+
+                if (saveFile && recordedChunks.length > 0) {
+                    const blob = new Blob(recordedChunks, { type: 'audio/mpeg' });
+                    const url = URL.createObjectURL(blob);
+                    const nowObj = new Date();
+                    const stamp = nowObj.getFullYear() +
+                        String(nowObj.getMonth() + 1).padStart(2, '0') +
+                        String(nowObj.getDate()).padStart(2, '0') + '_' +
+                        String(nowObj.getHours()).padStart(2, '0') +
+                        String(nowObj.getMinutes()).padStart(2, '0');
+
+                    const a = document.createElement('a');
+                    a.style.display = 'none';
+                    a.href = url;
+                    a.download = `${recordStationTitle}_${stamp}.mp3`;
+                    document.body.appendChild(a);
+                    a.click();
+                    setTimeout(() => {
+                        document.body.removeChild(a);
+                        URL.revokeObjectURL(url);
+                    }, 1000);
+                }
+                recordedChunks = [];
+                recordedBytes = 0;
             }
 
             function copyUrl(){
@@ -609,18 +744,36 @@ def index():
                 }
             }
             function back(){ 
+                if (isRecording) {
+                    stopRecording(true);
+                }
                 player.style.display = "none"; 
                 audio.pause(); 
                 current = -1; 
             }
 
-            document.addEventListener("keydown", e=>{
+            document.addEventListener("keydown", e => {
+                // Ignore shortcuts while typing in the search input
+                if (document.activeElement && document.activeElement.id === "searchInput") {
+                    return;
+                }
+
                 const k = e.key;
-                if(player.style.display === "block"){
-                    if(k==="2") prev();
-                    else if(k==="8") next();
-                    else if(k==="5") (audio.paused?audio.play():audio.pause());
-                    else if(k==="0") back();
+                if (k === "0") {
+                    e.preventDefault();
+                    playRandomAir();
+                    return;
+                }
+
+                if (player.style.display === "block") {
+                    if (k === "*") {
+                        e.preventDefault();
+                        toggleRecord();
+                    }
+                    else if (k === "2") prev();
+                    else if (k === "8") next();
+                    else if (k === "5") (audio.paused ? audio.play() : audio.pause());
+                    else if (k === "#") back();
                 }
             });
         </script>
