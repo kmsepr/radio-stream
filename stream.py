@@ -14,6 +14,8 @@ if __name__ != "__main__":
     class MockProcess:
         def __init__(self): pass
         def kill(self): pass
+        def terminate(self): pass
+        def wait(self, timeout=None): return 0
         def stdout(self):
             yield b""
             
@@ -27,11 +29,30 @@ if __name__ != "__main__":
 
 app = Flask(__name__)
 
-# Server-side recording storage
+# Server-side recording storage & safety limits
 RECORDINGS_DIR = "/tmp/radio_recordings"
 os.makedirs(RECORDINGS_DIR, exist_ok=True)
+MAX_RECORD_BYTES = 100 * 1024 * 1024  # 100 MB safety cap
+MAX_FILE_AGE_SECONDS = 3600 * 4     # 4 hours auto-cleanup
 active_recordings = {}
 recordings_lock = threading.Lock()
+
+
+def cleanup_old_recordings():
+    """Deletes old temporary recordings in /tmp/radio_recordings so disk stays clean."""
+    now_ts = time.time()
+    try:
+        for fname in os.listdir(RECORDINGS_DIR):
+            fpath = os.path.join(RECORDINGS_DIR, fname)
+            if os.path.isfile(fpath):
+                try:
+                    if now_ts - os.path.getmtime(fpath) > MAX_FILE_AGE_SECONDS:
+                        os.remove(fpath)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
 
 # 📡 Categorized Radio & TV Stations
 STATION_CATEGORIES = {
@@ -186,9 +207,11 @@ def update_all_akashvani():
 def schedule_periodic_updates(interval_hours=12):
     """Background worker: fetches on launch and refreshes every 12 hours without blocking startup."""
     def worker():
+        cleanup_old_recordings()
         update_all_akashvani()
         while True:
             time.sleep(interval_hours * 3600)
+            cleanup_old_recordings()
             update_all_akashvani()
 
     thread = threading.Thread(target=worker, daemon=True)
@@ -198,8 +221,8 @@ def schedule_periodic_updates(interval_hours=12):
 schedule_periodic_updates(interval_hours=12)
 
 
-# 🔄 FFmpeg audio proxy
-def generate_stream(url):
+# 🔄 FFmpeg audio proxy with clean stop support
+def generate_stream(url, stop_event=None):
 
     def build_command(is_amagi):
         base = [
@@ -231,47 +254,65 @@ def generate_stream(url):
 
         return base
 
+    def run_ffmpeg(cmd):
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=16384
+        )
+        try:
+            while True:
+                if stop_event and stop_event.is_set():
+                    break
+                chunk = proc.stdout.read(16384)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            try:
+                if proc.stdout:
+                    proc.stdout.close()
+            except Exception:
+                pass
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
+
     is_amagi = "amagi.tv" in url
 
     while True:
+        if stop_event and stop_event.is_set():
+            break
         try:
-            command = build_command(is_amagi)
-
-            process = subprocess.Popen(
-                command,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                bufsize=16384
-            )
-
             got_data = False
-
-            while True:
-                chunk = process.stdout.read(16384)
-                if not chunk:
+            for chunk in run_ffmpeg(build_command(is_amagi)):
+                if stop_event and stop_event.is_set():
                     break
                 got_data = True
                 yield chunk
 
+            if stop_event and stop_event.is_set():
+                break
+
             if is_amagi and not got_data:
                 print("⚠️ Asianet fallback retry...")
-                fallback_cmd = build_command(False)
-                process = subprocess.Popen(
-                    fallback_cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    bufsize=16384
-                )
-
-                while True:
-                    chunk = process.stdout.read(16384)
-                    if not chunk:
+                for chunk in run_ffmpeg(build_command(False)):
+                    if stop_event and stop_event.is_set():
                         break
                     yield chunk
 
         except Exception as e:
             print("FFmpeg error:", e)
 
+        if stop_event and stop_event.is_set():
+            break
         time.sleep(1)
 
 
@@ -290,6 +331,8 @@ def start_record_route(station_name):
     url = RADIO_STATIONS.get(station_name)
     if not url:
         return jsonify({"error": "Station not found"}), 404
+
+    cleanup_old_recordings()
 
     st_title = station_name
     for cat in STATION_CATEGORIES.values():
@@ -316,12 +359,15 @@ def start_record_route(station_name):
     def writer():
         try:
             with open(filepath, "wb") as f:
-                for chunk in generate_stream(url):
+                for chunk in generate_stream(url, stop_event=stop_event):
                     if stop_event.is_set():
                         break
                     f.write(chunk)
                     with recordings_lock:
                         state["bytes"] += len(chunk)
+                        if state["bytes"] >= MAX_RECORD_BYTES:
+                            stop_event.set()
+                            break
         finally:
             with recordings_lock:
                 state["done"] = True
@@ -341,7 +387,7 @@ def stop_record_route(rec_id):
         return jsonify({"error": "Recording not found"}), 404
 
     state["stop_event"].set()
-    for _ in range(20):
+    for _ in range(30):
         if state["done"]:
             break
         time.sleep(0.1)
